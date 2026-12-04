@@ -1,0 +1,205 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: asapd-lite
+  namespace: kube-system
+  labels:
+    k8s-app: asapd-lite
+spec:
+  selector:
+    matchLabels:
+      k8s-app: asapd-lite
+  template:
+    metadata:
+      labels:
+        k8s-app: asapd-lite
+    spec:
+      priorityClassName: system-node-critical
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: node.kubernetes.io/instance-type
+                    operator: In
+                    values:
+                      - a4x-maxgpu-4g-metal
+                      - a4x-maxgpu-4g-metal-nolssd
+                  - key: cloud.google.com/gke-os-distribution
+                    operator: In
+                    values:
+                      - cos
+                      - ubuntu
+      tolerations:
+      - operator: Exists
+
+      # Use the host's network namespace. This is essential for managing the
+      # host's CX PFs.
+      hostNetwork: true
+
+      # Use the host's PID namespace. This can be useful for
+      # debugging and interacting with host processes.
+      hostPID: true
+      containers:
+      # Container 1: asapd-lite
+      - name: asapd-lite
+        image: us-docker.pkg.dev/gce-ai-infra/asapd-lite/asapd-lite:v0.0.16
+
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            set -x
+            /usr/local/bin/run_asapd_lite.sh --run_hairpin_probe=true --hairpin_sender_port_start=12345 --hairpin_receiver_port_start=23456 --metrics_domain=prod --special_dscp_mappings
+        env:
+        - name: LD_LIBRARY_PATH
+          value: /asapd-lite/controller
+        startupProbe:
+          httpGet:
+            path: /healthz
+            port: 19540
+          failureThreshold: 60
+          periodSeconds: 10
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 19540
+          initialDelaySeconds: 60
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 19540
+
+        securityContext:
+          # 'privileged: true' is required for modifying most host-level
+          # resources, including network devices and udev rules.
+          privileged: true
+
+        volumeMounts:
+        - name: host-sys
+          mountPath: /sys
+        - name: host-proc
+          mountPath: /proc
+        - name: host-udev-rules
+          mountPath: /etc/udev/rules.d
+        - name: host-run-udev
+          mountPath: /run/udev
+        - name: host-run-asapd-lite
+          mountPath: /run/asapd-lite
+        - mountPath: /hugepages-2Mi
+          name: hugepage-2mi
+        - name: var-log-google-asapd-lite
+          mountPath: /var/log/google/asapd-lite
+        - name: var-lib-google-asapd-lite
+          mountPath: /var/lib/google/asapd-lite
+        - name: host-systemd-system
+          mountPath: /etc/systemd/system
+        - name: host-run-systemd
+          mountPath: /run/systemd
+        resources:
+          limits:
+            hugepages-2Mi: 8192Mi
+            memory: 1024Mi
+
+      # Container 2: netslo-ebpf-manager
+      - name: netslo-ebpf-manager
+        image: us-docker.pkg.dev/gce-ai-infra/netslo-ebpf-manager/ebpf_manager:v1.0
+        imagePullPolicy: Always
+
+        command: ["/bin/bash", "-c"]
+        args:
+          - |
+            echo "Waiting for asapd-lite to be healthy..."
+            while ! curl -s -o /dev/null http://localhost:19540/healthz; do
+              echo "asapd-lite not healthy yet, sleeping..."
+              sleep 5
+            done
+            echo "asapd-lite is healthy. Starting NETSLO eBPF Manager..."
+            exec /usr/local/bin/bpf_manager
+
+        securityContext:
+          privileged: true
+
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+
+        volumeMounts:
+        - name: sys-fs-bpf
+          mountPath: /sys/fs/bpf
+        - name: kernel-debug
+          mountPath: /sys/kernel/debug
+        - name: lib-modules
+          mountPath: /lib/modules
+          readOnly: true
+        - name: host-sys
+          mountPath: /sys
+          readOnly: true
+        - name: var-log-google-netslo
+          mountPath: /var/log/google/netslo-ebpf-manager
+
+      volumes:
+      # common volumes.
+      - name: host-sys
+        hostPath:
+          path: /sys
+
+      # asapd-lite volumes.
+      - name: host-proc
+        hostPath:
+          path: /proc
+      - name: host-udev-rules
+        hostPath:
+          path: /etc/udev/rules.d
+      - name: host-run-udev
+        hostPath:
+          path: /run/udev
+      - name: host-run-asapd-lite
+        hostPath:
+          path: /run/asapd-lite
+          type: DirectoryOrCreate
+      - name: hugepage-2mi
+        emptyDir:
+          medium: HugePages-2Mi
+      - name: var-log-google-asapd-lite
+        hostPath:
+          path: /var/log/google/asapd-lite
+          type: DirectoryOrCreate
+      # Mount /var/lib/google/asapd-lite to provide a persistent location for
+      # the ipam binary on the host, allowing it to be executed from the host.
+      # This location was choosen based on this documentation
+      # https://docs.cloud.google.com/container-optimized-os/docs/concepts/disks-and-filesystem#working_with_the_file_system
+      # Hence, this may not necessarily be a suitable location for non-COS based
+      # systems.
+      - name: var-lib-google-asapd-lite
+        hostPath:
+          path: /var/lib/google/asapd-lite
+          type: DirectoryOrCreate
+      - name: host-systemd-system
+        hostPath:
+          path: /etc/systemd/system
+      - name: host-run-systemd
+        hostPath:
+          path: /run/systemd
+
+      # netslo-ebpf-manager volumes.
+      - name: sys-fs-bpf
+        hostPath:
+          path: /sys/fs/bpf
+          type: DirectoryOrCreate
+      - name: kernel-debug
+        hostPath:
+          path: /sys/kernel/debug
+      - name: lib-modules
+        hostPath:
+          path: /lib/modules
+      - name: var-log-google-netslo
+        hostPath:
+          path: /var/log/google/netslo-ebpf-manager
+          type: DirectoryOrCreate
+
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1%
