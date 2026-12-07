@@ -102,7 +102,7 @@ spec:
 
       # Container 2: netslo-ebpf-manager
       - name: netslo-ebpf-manager
-        image: us-docker.pkg.dev/gce-ai-infra/netslo-ebpf-manager/ebpf_manager:release
+        image: us-docker.pkg.dev/gce-ai-infra/netslo-ebpf-manager/ebpf_manager:v1.0
         imagePullPolicy: Always
 
         command: ["/bin/bash", "-c"]
