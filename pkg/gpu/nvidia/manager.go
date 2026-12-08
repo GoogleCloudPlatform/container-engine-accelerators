@@ -228,6 +228,13 @@ func (ngm *nvidiaGPUManager) DeviceSpec(deviceID string) ([]pluginapi.DeviceSpec
 			ContainerPath: path.Join(ngm.devDirectory, deviceID),
 			Permissions:   "mrw",
 		})
+		if ngm.gpuConfig.GPUFractionDivisor > 1 {
+			migSpecs := ngm.migDeviceManager.CapabilityDeviceSpecs(deviceID)
+			if len(migSpecs) == 0 {
+				glog.Warningf("No MIG capability devices found for vGPU device %q", deviceID)
+			}
+			deviceSpecs = append(deviceSpecs, migSpecs...)
+		}
 		return deviceSpecs, nil
 	}
 	return ngm.migDeviceManager.DeviceSpec(deviceID)

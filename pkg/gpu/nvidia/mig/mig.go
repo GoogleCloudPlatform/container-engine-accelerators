@@ -20,7 +20,9 @@ import (
 	"os"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/GoogleCloudPlatform/container-engine-accelerators/pkg/gpu/nvidia/nvmlutil"
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
@@ -115,6 +117,37 @@ func (d *DeviceManager) DeviceSpec(deviceID string) ([]pluginapi.DeviceSpec, err
 	}
 
 	return deviceSpecs, nil
+}
+
+// CapabilityDeviceSpecs returns the MIG capability device specs (excluding the
+// GPU device node itself) for all discovered partitions belonging to gpuID
+// (e.g. "nvidia0").
+func (d *DeviceManager) CapabilityDeviceSpecs(gpuID string) []pluginapi.DeviceSpec {
+	if gpuID == "" {
+		return nil
+	}
+	prefix := gpuID + "/"
+	var partitionIDs []string
+	for id := range d.gpuPartitionSpecs {
+		if strings.HasPrefix(id, prefix) {
+			partitionIDs = append(partitionIDs, id)
+		}
+	}
+	sort.Strings(partitionIDs)
+
+	gpuDevicePath := path.Join(d.devDirectory, gpuID)
+	seen := make(map[string]bool)
+	var capSpecs []pluginapi.DeviceSpec
+	for _, id := range partitionIDs {
+		for _, spec := range d.gpuPartitionSpecs[id] {
+			if spec.HostPath == gpuDevicePath || seen[spec.HostPath] {
+				continue
+			}
+			seen[spec.HostPath] = true
+			capSpecs = append(capSpecs, spec)
+		}
+	}
+	return capSpecs
 }
 
 // Start method performs the necessary initializations and starts the mig.DeviceManager.

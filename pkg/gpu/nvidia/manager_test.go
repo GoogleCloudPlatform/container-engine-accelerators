@@ -15,6 +15,7 @@
 package nvidia
 
 import (
+	"fmt"
 	"io/ioutil"
 	"os"
 	"path"
@@ -306,5 +307,143 @@ func Test_topology(t *testing.T) {
 			}
 
 		})
+	}
+}
+
+func setupVGPUFixture(t *testing.T) (string, string) {
+	t.Helper()
+	devDir := t.TempDir()
+	procDir := t.TempDir()
+
+	if err := os.MkdirAll(path.Join(procDir, "driver/nvidia/capabilities/gpu0/mig/gi0/ci0"), 0755); err != nil {
+		t.Fatalf("failed to create capabilities dir: %v", err)
+	}
+	if err := os.MkdirAll(path.Join(devDir, "nvidia-caps"), 0755); err != nil {
+		t.Fatalf("failed to create nvidia-caps dir: %v", err)
+	}
+
+	for file, minor := range map[string]int{
+		"driver/nvidia/capabilities/gpu0/mig/gi0/access":     12,
+		"driver/nvidia/capabilities/gpu0/mig/gi0/ci0/access": 13,
+	} {
+		content := fmt.Sprintf("DeviceFileMinor: %d\nDeviceFileMode: 292", minor)
+		if err := os.WriteFile(path.Join(procDir, file), []byte(content), 0644); err != nil {
+			t.Fatalf("failed to write %q: %v", file, err)
+		}
+	}
+
+	for _, dev := range []string{
+		nvidiaCtlDevice,
+		nvidiaUVMDevice,
+		nvidiaUVMToolsDevice,
+		nvidiaModesetDevice,
+		"nvidia0",
+		"nvidia-caps/nvidia-cap12",
+		"nvidia-caps/nvidia-cap13",
+	} {
+		if err := os.WriteFile(path.Join(devDir, dev), nil, 0644); err != nil {
+			t.Fatalf("failed to create device node %q: %v", dev, err)
+		}
+	}
+
+	origNvmlDeviceInfo := nvmlutil.NvmlDeviceInfo
+	nvmlutil.NvmlDeviceInfo = &nvmlutil.MockDeviceInfo{TestDevDir: devDir}
+	t.Cleanup(func() {
+		nvmlutil.NvmlDeviceInfo = origNvmlDeviceInfo
+	})
+
+	return devDir, procDir
+}
+
+func TestNvidiaGPUManagerDeviceSpecVGPU(t *testing.T) {
+	devDir, procDir := setupVGPUFixture(t)
+
+	nvidia0Spec := pluginapi.DeviceSpec{
+		HostPath:      path.Join(devDir, "nvidia0"),
+		ContainerPath: path.Join(devDir, "nvidia0"),
+		Permissions:   "mrw",
+	}
+	vgpuSpecs := []pluginapi.DeviceSpec{
+		nvidia0Spec,
+		{
+			HostPath:      path.Join(devDir, "nvidia-caps/nvidia-cap12"),
+			ContainerPath: path.Join(devDir, "nvidia-caps/nvidia-cap12"),
+			Permissions:   "mrw",
+		},
+		{
+			HostPath:      path.Join(devDir, "nvidia-caps/nvidia-cap13"),
+			ContainerPath: path.Join(devDir, "nvidia-caps/nvidia-cap13"),
+			Permissions:   "mrw",
+		},
+	}
+
+	tests := []struct {
+		name      string
+		gpuConfig GPUConfig
+		deviceID  string
+		wantSpecs []pluginapi.DeviceSpec
+	}{
+		{
+			name:      "vgpu",
+			gpuConfig: GPUConfig{GPUFractionDivisor: 8},
+			deviceID:  "nvidia0",
+			wantSpecs: vgpuSpecs,
+		},
+		{
+			name: "vgpu_time_sharing",
+			gpuConfig: GPUConfig{
+				GPUFractionDivisor: 4,
+				GPUSharingConfig: GPUSharingConfig{
+					GPUSharingStrategy:     "time-sharing",
+					MaxSharedClientsPerGPU: 2,
+				},
+			},
+			deviceID:  "nvidia0/vgpu0",
+			wantSpecs: vgpuSpecs,
+		},
+		{
+			name:      "non_vgpu",
+			gpuConfig: GPUConfig{GPUFractionDivisor: 1},
+			deviceID:  "nvidia0",
+			wantSpecs: []pluginapi.DeviceSpec{nvidia0Spec},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ngm := NewNvidiaGPUManager(devDir, procDir, nil, tc.gpuConfig)
+			if err := ngm.Start(); err != nil {
+				t.Fatalf("ngm.Start() failed: %v", err)
+			}
+
+			gotPhys := ngm.ListPhysicalDevices()
+			wantPhys := map[string]pluginapi.Device{
+				"nvidia0": {ID: "nvidia0", Health: pluginapi.Healthy},
+			}
+			if diff := cmp.Diff(wantPhys, gotPhys); diff != "" {
+				t.Errorf("ngm.ListPhysicalDevices() diff (-want +got):\n%s", diff)
+			}
+
+			gotSpecs, err := ngm.DeviceSpec(tc.deviceID)
+			if err != nil {
+				t.Fatalf("ngm.DeviceSpec(%q) failed: %v", tc.deviceID, err)
+			}
+			if diff := cmp.Diff(tc.wantSpecs, gotSpecs); diff != "" {
+				t.Errorf("ngm.DeviceSpec(%q) diff (-want +got):\n%s", tc.deviceID, diff)
+			}
+		})
+	}
+}
+
+func TestNvidiaGPUManagerDeviceSpecUnhealthyVGPU(t *testing.T) {
+	devDir, procDir := setupVGPUFixture(t)
+	ngm := NewNvidiaGPUManager(devDir, procDir, nil, GPUConfig{GPUFractionDivisor: 2})
+	if err := ngm.Start(); err != nil {
+		t.Fatalf("ngm.Start() failed: %v", err)
+	}
+	ngm.SetDeviceHealth("nvidia0", pluginapi.Unhealthy, nil)
+
+	if got, err := ngm.DeviceSpec("nvidia0"); err == nil {
+		t.Errorf("ngm.DeviceSpec(%q) = (%v, nil), want non-nil error", "nvidia0", got)
 	}
 }
