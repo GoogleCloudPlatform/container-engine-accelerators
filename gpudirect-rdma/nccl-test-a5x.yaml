@@ -1,0 +1,291 @@
+apiVersion: resource.nvidia.com/v1beta1
+kind: ComputeDomain
+metadata:
+  name: nccl-xdomain-compute-domain
+spec:
+  numNodes: 2
+  channel:
+    resourceClaimTemplate:
+      name: nccl-xdomain-compute-domain-channel
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: all-mrdma
+spec:
+  spec:
+    devices:
+      requests:
+      - name: req-mrdma
+        exactly:
+          deviceClassName: mrdma.google.com
+          allocationMode: ExactCount
+          count: 8
+      config:
+      - opaque:
+          driver: dra.net
+          parameters:
+            interface:
+              type: IPVLAN
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nccl-xdomain-host-1
+spec:
+  selector:
+    name: nccl-xdomain-host-1
+  clusterIP: None
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nccl-xdomain-host-1
+  labels:
+    name: nccl-xdomain-host-1
+    app: nccl-xdomain-test
+  annotations:
+    compute-domain.nvidia.com/channel-claim-template: nccl-xdomain-compute-domain-channel
+    compute-domain.nvidia.com/domain-name: nccl-xdomain-compute-domain
+spec:
+  restartPolicy: Never
+  hostPID: false
+  tolerations:
+  - key: "nvidia.com/gpu"
+    operator: "Equal"
+    value: "present"
+    effect: "NoSchedule"
+  - key: "kubernetes.io/arch"
+    operator: "Equal"
+    value: "arm64"
+    effect: "NoSchedule"
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: cloud.google.com/gke-accelerator
+            operator: In
+            values:
+            - nvidia-vr200
+          - key: kubernetes.io/arch
+            operator: In
+            values:
+            - arm64
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app: nccl-xdomain-test
+          topologyKey: cloud.google.com/gce-topology-subblock
+  volumes:
+  - name: library-dir-host
+    hostPath:
+      path: /home/kubernetes/bin/nvidia
+  - name: shared-memory
+    emptyDir:
+      medium: "Memory"
+      sizeLimit: 250Gi
+  containers:
+  - name: test
+    image: us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-vr200-container:v1.0-2.32.6
+    securityContext:
+      capabilities:
+        add: ["IPC_LOCK"]
+    resources:
+      requests:
+        cpu: 150m
+        nvidia.com/gpu: 4
+      limits:
+        nvidia.com/gpu: 4
+      claims:
+      - name: compute-domain-channel
+      - name: rdma
+    volumeMounts:
+    - name: library-dir-host
+      mountPath: /usr/local/nvidia
+    - name: shared-memory
+      mountPath: /dev/shm
+    env:
+    - name: OMPI_ALLOW_RUN_AS_ROOT
+      value: "1"
+    - name: OMPI_ALLOW_RUN_AS_ROOT_CONFIRM
+      value: "1"
+    - name: LD_LIBRARY_PATH
+      value: /var/nccl/current/lib:/usr/local/cuda-13.5/lib64:/opt/rdma-core/build/lib:/usr/lib/aarch64-linux-gnu:/usr/local/nvidia/lib64
+    - name: UCX_NET_DEVICES
+      value: eth0
+    - name: NCCL_DEBUG
+      value: WARN
+    - name: NCCL_SOCKET_IFNAME
+      value: eth0
+    - name: NCCL_NET
+      value: IB
+    - name: NCCL_IB_HCA
+      value: "=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7"
+    - name: NCCL_IB_ROCE_VERSION_NUM
+      value: "2"
+    - name: NCCL_IB_ADDR_FAMILY
+      value: AF_INET6
+    - name: NCCL_IB_ADDR_RANGE
+      value: "fd36::/16"
+    - name: NCCL_IB_TC
+      value: "52"
+    - name: NCCL_IB_FIFO_TC
+      value: "84"
+    - name: NCCL_IB_ADAPTIVE_ROUTING
+      value: "1"
+    - name: NCCL_IB_OOO_RQ
+      value: "1"
+    - name: NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE
+      value: "0"
+    - name: HWLOC_COMPONENTS
+      value: "-pci"
+    command: ["/bin/bash", "-c"]
+    args:
+    - |
+      set -ex
+      mkdir -p /run/sshd
+      ssh-keygen -A
+      /usr/sbin/sshd -p 222 -o PermitRootLogin=yes -o PubkeyAuthentication=yes -o StrictModes=no
+      seq -f "nccl-xdomain-host-%.0f port=222 slots=4" 1 2 > /tmp/hostfile
+      echo "Cross-Domain RDMA Pod Booted!"
+      sleep infinity
+  resourceClaims:
+  - name: compute-domain-channel
+    resourceClaimTemplateName: nccl-xdomain-compute-domain-channel
+  - name: rdma
+    resourceClaimTemplateName: all-mrdma
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nccl-xdomain-host-2
+spec:
+  selector:
+    name: nccl-xdomain-host-2
+  clusterIP: None
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: nccl-xdomain-host-2
+  labels:
+    name: nccl-xdomain-host-2
+    app: nccl-xdomain-test
+  annotations:
+    compute-domain.nvidia.com/channel-claim-template: nccl-xdomain-compute-domain-channel
+    compute-domain.nvidia.com/domain-name: nccl-xdomain-compute-domain
+spec:
+  restartPolicy: Never
+  hostPID: false
+  tolerations:
+  - key: "nvidia.com/gpu"
+    operator: "Equal"
+    value: "present"
+    effect: "NoSchedule"
+  - key: "kubernetes.io/arch"
+    operator: "Equal"
+    value: "arm64"
+    effect: "NoSchedule"
+  affinity:
+    nodeAffinity:
+      requiredDuringSchedulingIgnoredDuringExecution:
+        nodeSelectorTerms:
+        - matchExpressions:
+          - key: cloud.google.com/gke-accelerator
+            operator: In
+            values:
+            - nvidia-vr200
+          - key: kubernetes.io/arch
+            operator: In
+            values:
+            - arm64
+    podAntiAffinity:
+      preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchLabels:
+              app: nccl-xdomain-test
+          topologyKey: cloud.google.com/gce-topology-subblock
+  volumes:
+  - name: library-dir-host
+    hostPath:
+      path: /home/kubernetes/bin/nvidia
+  - name: shared-memory
+    emptyDir:
+      medium: "Memory"
+      sizeLimit: 250Gi
+  containers:
+  - name: test
+    image: us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-vr200-container:v1.0-2.32.6
+    securityContext:
+      capabilities:
+        add: ["IPC_LOCK"]
+    resources:
+      requests:
+        cpu: 150m
+        nvidia.com/gpu: 4
+      limits:
+        nvidia.com/gpu: 4
+      claims:
+      - name: compute-domain-channel
+      - name: rdma
+    volumeMounts:
+    - name: library-dir-host
+      mountPath: /usr/local/nvidia
+    - name: shared-memory
+      mountPath: /dev/shm
+    env:
+    - name: OMPI_ALLOW_RUN_AS_ROOT
+      value: "1"
+    - name: OMPI_ALLOW_RUN_AS_ROOT_CONFIRM
+      value: "1"
+    - name: LD_LIBRARY_PATH
+      value: /var/nccl/current/lib:/usr/local/cuda-13.5/lib64:/opt/rdma-core/build/lib:/usr/lib/aarch64-linux-gnu:/usr/local/nvidia/lib64
+    - name: UCX_NET_DEVICES
+      value: eth0
+    - name: NCCL_DEBUG
+      value: WARN
+    - name: NCCL_SOCKET_IFNAME
+      value: eth0
+    - name: NCCL_NET
+      value: IB
+    - name: NCCL_IB_HCA
+      value: "=mlx5_0,mlx5_1,mlx5_2,mlx5_3,mlx5_4,mlx5_5,mlx5_6,mlx5_7"
+    - name: NCCL_IB_ROCE_VERSION_NUM
+      value: "2"
+    - name: NCCL_IB_ADDR_FAMILY
+      value: AF_INET6
+    - name: NCCL_IB_ADDR_RANGE
+      value: "fd36::/16"
+    - name: NCCL_IB_TC
+      value: "52"
+    - name: NCCL_IB_FIFO_TC
+      value: "84"
+    - name: NCCL_IB_ADAPTIVE_ROUTING
+      value: "1"
+    - name: NCCL_IB_OOO_RQ
+      value: "1"
+    - name: NCCL_NVLINK_UTIL_CENTRIC_SCHED_ENABLE
+      value: "0"
+    - name: HWLOC_COMPONENTS
+      value: "-pci"
+    command: ["/bin/bash", "-c"]
+    args:
+    - |
+      set -ex
+      mkdir -p /run/sshd
+      ssh-keygen -A
+      /usr/sbin/sshd -p 222 -o PermitRootLogin=yes -o PubkeyAuthentication=yes -o StrictModes=no
+      seq -f "nccl-xdomain-host-%.0f port=222 slots=4" 1 2 > /tmp/hostfile
+      echo "Cross-Domain RDMA Pod Booted!"
+      sleep infinity
+  resourceClaims:
+  - name: compute-domain-channel
+    resourceClaimTemplateName: nccl-xdomain-compute-domain-channel
+  - name: rdma
+    resourceClaimTemplateName: all-mrdma
