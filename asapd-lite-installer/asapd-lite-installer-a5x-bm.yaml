@@ -58,9 +58,7 @@ spec:
               --mp_tx_psl_hash_algo=ROUND_ROBIN \
               --check_mstflint_version=true \
               --asapd_lite_enable_csig_8b_tx=true \
-              --asapd_lite_enable_csig_8b_rx=true \
-              --enable_acs_telemetry=true \
-              --asapd_lite_log2_sample_rate_ingress=10
+              --asapd_lite_enable_csig_8b_rx=true
         env:
         - name: LD_LIBRARY_PATH
           value: /asapd-lite/controller
