@@ -44,8 +44,15 @@ func (s *pluginServiceV1Beta1) ListAndWatch(emtpy *pluginapi.Empty, stream plugi
 	for {
 		select {
 		case d := <-s.ngm.Health:
-			glog.Infof("device-plugin: %s device marked as %s", d.ID, d.Health)
-			s.ngm.SetDeviceHealth(d.ID, d.Health, d.Topology)
+			if d.Health == pluginapi.Unhealthy {
+				s.ngm.setUnhealthy(d.ID, HealthReasonXID, d.Topology, false)
+			} else {
+				s.ngm.setHealthy(d.ID, HealthReasonXID, d.Topology, false)
+			}
+			if err := s.sendDevices(stream); err != nil {
+				return err
+			}
+		case <-s.ngm.healthNotify:
 			if err := s.sendDevices(stream); err != nil {
 				return err
 			}
