@@ -251,7 +251,9 @@ func (ngm *nvidiaGPUManager) DeviceSpec(deviceID string) ([]pluginapi.DeviceSpec
 		deviceID = physicalDeviceID
 	}
 	if ngm.gpuConfig.GPUPartitionSize == "" {
+		ngm.devicesMutex.Lock()
 		dev, ok := ngm.devices[deviceID]
+		ngm.devicesMutex.Unlock()
 		if !ok {
 			return deviceSpecs, fmt.Errorf("invalid allocation request with non-existing device %s", deviceID)
 		}

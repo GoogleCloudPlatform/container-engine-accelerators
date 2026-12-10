@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/container-engine-accelerators/pkg/gpu/nvidia/nvmlutil"
@@ -507,4 +508,42 @@ func TestListPhysicalGPUsAndHealthAcrossModes(t *testing.T) {
 	if got := ngm.ListPhysicalGPUs()["nvidia0"].Topology; !reflect.DeepEqual(got, topo0) {
 		t.Errorf("nvidia0 topology = %+v, want %+v", got, topo0)
 	}
+}
+
+func TestDeviceSpecConcurrentWithSetDeviceHealth(t *testing.T) {
+	devDir := t.TempDir()
+	procDir := t.TempDir()
+	ngm := NewNvidiaGPUManager(devDir, procDir, nil, GPUConfig{})
+	ngm.SetDeviceHealth("nvidia0", pluginapi.Healthy, nil)
+	ngm.SetDeviceHealth("nvidia1", pluginapi.Healthy, nil)
+
+	const iters = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			health := pluginapi.Unhealthy
+			if i%2 == 1 {
+				health = pluginapi.Healthy
+			}
+			ngm.SetDeviceHealth("nvidia0", health, nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			specs, err := ngm.DeviceSpec("nvidia1")
+			if err != nil {
+				t.Errorf("DeviceSpec(nvidia1) unexpected err: %v", err)
+				return
+			}
+			if len(specs) != 1 {
+				t.Errorf("DeviceSpec(nvidia1) len = %d, want 1", len(specs))
+				return
+			}
+			_, _ = ngm.DeviceSpec("nvidia0")
+		}
+	}()
+	wg.Wait()
 }
