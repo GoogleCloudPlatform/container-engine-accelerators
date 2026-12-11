@@ -24,4 +24,4 @@ RUN chmod a+x /go/src/github.com/GoogleCloudPlatform/container-engine-accelerato
 
 FROM gke.gcr.io/gke-distroless/bash:gke_distroless_20260207.00_p0@sha256:002b4b70bf122aaed02d9ba7158a5ce8424a5cc4342cc304ab6c254943f6a5da
 COPY --from=builder /go/src/github.com/GoogleCloudPlatform/container-engine-accelerators/device_injector /usr/bin/device_injector
-CMD ["/usr/bin/device_injector"]
+ENTRYPOINT ["/usr/bin/device_injector"]
