@@ -43,7 +43,7 @@ spec:
       containers:
       # Container 1: asapd-lite
       - name: asapd-lite
-        image: us-docker.pkg.dev/gce-ai-infra/asapd-lite/asapd-lite:v0.0.16
+        image: us-docker.pkg.dev/gce-ai-infra/asapd-lite/asapd-lite:v0.0.17
 
         command: ["/bin/bash", "-c"]
         args:
