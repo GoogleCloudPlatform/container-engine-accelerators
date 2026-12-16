@@ -53,6 +53,7 @@ const (
 	nvidiaModesetDevice  = "nvidia-modeset"
 
 	nvidiaDeviceRE            = `^nvidia[0-9]*$`
+	nvidiaFSDeviceRE          = `^nvidia-fs[0-9]+$`
 	gpuCheckInterval          = 10 * time.Second
 	pluginSocketCheckInterval = 1 * time.Second
 
@@ -64,8 +65,9 @@ const (
 )
 
 var (
-	resourceName   = "nvidia.com/gpu"
-	pciDevicesRoot = "/sys/bus/pci/devices"
+	resourceName        = "nvidia.com/gpu"
+	pciDevicesRoot      = "/sys/bus/pci/devices"
+	nvidiaFSDeviceRegex = regexp.MustCompile(nvidiaFSDeviceRE)
 )
 
 // GPUConfig stores the settings used to configure the GPUs on a node.
@@ -310,6 +312,26 @@ func (ngm *nvidiaGPUManager) discoverNumGPUs() (int, error) {
 	return deviceCount, nil
 }
 
+// discoverNvidiaFSDevices returns optional GPUDirect Storage device paths
+// (/dev/nvidia-fs0, /dev/nvidia-fs1, ...) present in devDirectory.
+func (ngm *nvidiaGPUManager) discoverNvidiaFSDevices() []string {
+	files, err := os.ReadDir(ngm.devDirectory)
+	if err != nil {
+		glog.Warningf("Failed to read dev directory %q for nvidia-fs devices: %v", ngm.devDirectory, err)
+		return nil
+	}
+	var devices []string
+	for _, f := range files {
+		if f.IsDir() {
+			continue
+		}
+		if nvidiaFSDeviceRegex.MatchString(f.Name()) {
+			devices = append(devices, path.Join(ngm.devDirectory, f.Name()))
+		}
+	}
+	return devices
+}
+
 // isMpsHealthy checks whether MPS control daemon is running and healhty on the node.
 func (ngm *nvidiaGPUManager) isMpsHealthy() error {
 	var out bytes.Buffer
@@ -393,6 +415,12 @@ func (ngm *nvidiaGPUManager) Start() error {
 	nvidiaUVMToolsDevicePath := path.Join(ngm.devDirectory, nvidiaUVMToolsDevice)
 	if _, err := os.Stat(nvidiaUVMToolsDevicePath); err == nil {
 		ngm.defaultDevices = append(ngm.defaultDevices, nvidiaUVMToolsDevicePath)
+	}
+
+	nvidiaFSDevices := ngm.discoverNvidiaFSDevices()
+	if len(nvidiaFSDevices) > 0 {
+		glog.Infof("Found %d nvidia-fs device(s): %v", len(nvidiaFSDevices), nvidiaFSDevices)
+		ngm.defaultDevices = append(ngm.defaultDevices, nvidiaFSDevices...)
 	}
 
 	if err := ngm.discoverGPUs(); err != nil {
