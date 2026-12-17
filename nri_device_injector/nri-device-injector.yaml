@@ -53,7 +53,7 @@ spec:
       hostNetwork: true
       hostPID: true
       containers:
-        - image: "gcr.io/gke-release/nri-device-injector@sha256:6e79483d52abdc28454bf186320b10a56b0f117a10e8d65d5c74dbb821a76970"
+        - image: "gcr.io/gke-release/nri-device-injector@sha256:d5a2f55c333f172d83cee1c690e7e9dfa2d9eaa926ecaa73dd0c014aa2ab85fd"
           name: device-injector
           resources:
             requests:
@@ -65,6 +65,8 @@ spec:
               mountPath: /dev
             - name: nri
               mountPath: /var/run/nri
+            - name: pod-resources
+              mountPath: /var/lib/kubelet/pod-resources
       volumes:
         - name: root
           hostPath:
@@ -75,3 +77,6 @@ spec:
         - name: dev
           hostPath:
             path: /dev
+        - name: pod-resources
+          hostPath:
+            path: /var/lib/kubelet/pod-resources
