@@ -1,23 +1,25 @@
 # NRI Device Injector Plugin
 
-Based on [containerd NRI](https://github.com/containerd/nri/tree/main) and the [example plugin](https://github.com/containerd/nri/tree/main/plugins/device-injector), this device injector plugin injects devices into containers specified by pod annotations. 
+Based on [containerd NRI](https://github.com/containerd/nri/tree/main) and the [example plugin](https://github.com/containerd/nri/tree/main/plugins/device-injector), this device injector plugin injects allowlisted NVIDIA GPU and GPUDirect character devices into containers specified by pod annotations.
 
 ## To annotate pod with device injections
-Devices are annotated with the key `devices.gke.io/container.$CONTAINER_NAME` to have devices injected into `$CONTAINER_NAME`. Full annotation of a device is 
-```
+Devices are annotated with the key `devices.gke.io/container.$CONTAINER_NAME` to have devices injected into `$CONTAINER_NAME`:
+```yaml
 annotations:
     devices.gke.io/container.$CONTAINER_NAME: |+
         - path: $PATH
-          type: $TYPE
-          major: $MAJOR
-          minor: $MINOR
-          file_mode: $FILE_MODE
-          uid: $UID
-          gid: $GID
 ```
-`path` is madatory, and the rest can be omitted.
+Only `path` is accepted. Device major/minor numbers, permissions, UID, and GID are read directly from the host device node via `lstat`. Permitted character device paths are:
+- `/dev/nvidia[0-9]+`
+- `/dev/nvidiactl`
+- `/dev/nvidia-uvm`
+- `/dev/dmabuf_import_helper`
+- `/dev/nvidia-caps/nvidia-cap[0-9]+`
+
+Requested paths are checked against the kubelet PodResources API (`/var/lib/kubelet/pod-resources/kubelet.sock`, mounted by `nri-device-injector.yaml`). The plugin fails closed if the pod holds no `nvidia.com/gpu` devices, the kubelet socket is unavailable, or the annotation requests an unallocated or unknown `nvidia-cap*` path. When a pod holds at least one GPU, `master` skips unallocated `/dev/nvidia[0-9]+` paths and global `mig/config` and `mig/monitor` capabilities with a warning (promoted `v1.36.8-gke.0` images fail closed on unallocated `/dev/nvidia[0-9]+` paths as well, skipping only global `mig/config` and `mig/monitor` capabilities).
+
 Example annotation to inject 3 GPU devices into container `test`:
-```
+```yaml
 annotations:
     devices.gke.io/container.test: |+
         - path: /dev/nvidia0
