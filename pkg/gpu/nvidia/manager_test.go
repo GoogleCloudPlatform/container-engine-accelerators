@@ -15,6 +15,7 @@
 package nvidia
 
 import (
+	"context"
 	"fmt"
 	"io/ioutil"
 	"os"
@@ -445,5 +446,119 @@ func TestNvidiaGPUManagerDeviceSpecUnhealthyVGPU(t *testing.T) {
 
 	if got, err := ngm.DeviceSpec("nvidia0"); err == nil {
 		t.Errorf("ngm.DeviceSpec(%q) = (%v, nil), want non-nil error", "nvidia0", got)
+	}
+}
+
+func TestNvidiaGPUManagerNvidiaFSDevices(t *testing.T) {
+	tests := []struct {
+		name               string
+		extraFiles         []string
+		extraDirs          []string
+		wantDefaultDevices []string
+	}{
+		{
+			name: "no_nvidia_fs_devices",
+			wantDefaultDevices: []string{
+				nvidiaCtlDevice,
+				nvidiaUVMDevice,
+				nvidiaModesetDevice,
+				nvidiaUVMToolsDevice,
+			},
+		},
+		{
+			name: "with_nvidia_fs_devices",
+			extraFiles: []string{
+				"nvidia-fs0",
+				"nvidia-fs1",
+				"nvidia-fs15",
+				// Non-matching files that should be ignored.
+				"nvidia-fs",
+				"nvidia-fs-extra",
+				"nvidia-fs0a",
+			},
+			extraDirs: []string{
+				"nvidia-fs2",
+			},
+			wantDefaultDevices: []string{
+				nvidiaCtlDevice,
+				nvidiaUVMDevice,
+				nvidiaModesetDevice,
+				nvidiaUVMToolsDevice,
+				"nvidia-fs0",
+				"nvidia-fs1",
+				"nvidia-fs15",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			devDir := t.TempDir()
+			for _, dev := range append([]string{
+				nvidiaCtlDevice,
+				nvidiaUVMDevice,
+				nvidiaModesetDevice,
+				nvidiaUVMToolsDevice,
+				"nvidia0",
+			}, tc.extraFiles...) {
+				if err := os.WriteFile(path.Join(devDir, dev), nil, 0644); err != nil {
+					t.Fatalf("failed to create device node %q: %v", dev, err)
+				}
+			}
+			for _, dir := range tc.extraDirs {
+				if err := os.MkdirAll(path.Join(devDir, dir), 0755); err != nil {
+					t.Fatalf("failed to create directory %q: %v", dir, err)
+				}
+			}
+
+			origNvmlDeviceInfo := nvmlutil.NvmlDeviceInfo
+			nvmlutil.NvmlDeviceInfo = &nvmlutil.MockDeviceInfo{TestDevDir: devDir}
+			t.Cleanup(func() {
+				nvmlutil.NvmlDeviceInfo = origNvmlDeviceInfo
+			})
+
+			ngm := NewNvidiaGPUManager(devDir, "", nil, GPUConfig{})
+			if err := ngm.Start(); err != nil {
+				t.Fatalf("ngm.Start() failed: %v", err)
+			}
+
+			var wantDefaultPaths []string
+			for _, dev := range tc.wantDefaultDevices {
+				wantDefaultPaths = append(wantDefaultPaths, path.Join(devDir, dev))
+			}
+			if diff := cmp.Diff(wantDefaultPaths, ngm.defaultDevices); diff != "" {
+				t.Errorf("ngm.defaultDevices diff (-want +got):\n%s", diff)
+			}
+
+			plugin := &pluginServiceV1Beta1{ngm: ngm}
+			resp, err := plugin.Allocate(context.Background(), &pluginapi.AllocateRequest{
+				ContainerRequests: []*pluginapi.ContainerAllocateRequest{
+					{DevicesIDs: []string{"nvidia0"}},
+				},
+			})
+			if err != nil {
+				t.Fatalf("plugin.Allocate() failed: %v", err)
+			}
+			if len(resp.ContainerResponses) != 1 {
+				t.Fatalf("len(resp.ContainerResponses) = %d, want 1", len(resp.ContainerResponses))
+			}
+
+			var wantSpecs []*pluginapi.DeviceSpec
+			wantSpecs = append(wantSpecs, &pluginapi.DeviceSpec{
+				HostPath:      path.Join(devDir, "nvidia0"),
+				ContainerPath: path.Join(devDir, "nvidia0"),
+				Permissions:   "mrw",
+			})
+			for _, p := range wantDefaultPaths {
+				wantSpecs = append(wantSpecs, &pluginapi.DeviceSpec{
+					HostPath:      p,
+					ContainerPath: p,
+					Permissions:   "mrw",
+				})
+			}
+			if diff := cmp.Diff(wantSpecs, resp.ContainerResponses[0].Devices); diff != "" {
+				t.Errorf("Allocate() Devices diff (-want +got):\n%s", diff)
+			}
+		})
 	}
 }
