@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -61,6 +62,16 @@ const (
 	mpsActiveThreadCmd = "get_default_active_thread_percentage"
 	mpsMemLimitEnv     = "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"
 	mpsThreadLimitEnv  = "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE"
+)
+
+// HealthReason identifies a distinct source marking a GPU device Unhealthy.
+// Reasons behave like taints: a device only returns to Healthy once every
+// active reason for that device has been explicitly cleared.
+type HealthReason string
+
+const (
+	HealthReasonXID      HealthReason = "xid"
+	HealthReasonGPUReset HealthReason = "gpu-reset"
 )
 
 var (
@@ -153,7 +164,10 @@ type nvidiaGPUManager struct {
 	gpuConfig           GPUConfig
 	migDeviceManager    mig.DeviceManager
 	Health              chan pluginapi.Device
-	totalMemPerGPU      uint64 // Total memory available per GPU (in MB)
+	healthNotify        chan struct{}
+	// unhealthyReasons maps normalized device ID -> set of active unhealthy reasons.
+	unhealthyReasons map[string]map[HealthReason]struct{}
+	totalMemPerGPU   uint64 // Total memory available per GPU (in MB)
 }
 
 func NewNvidiaGPUManager(devDirectory, procDirectory string, mountPaths []pluginapi.Mount, gpuConfig GPUConfig) *nvidiaGPUManager {
@@ -168,15 +182,51 @@ func NewNvidiaGPUManager(devDirectory, procDirectory string, mountPaths []plugin
 		gpuConfig:           gpuConfig,
 		migDeviceManager:    mig.NewDeviceManager(devDirectory, procDirectory),
 		Health:              make(chan pluginapi.Device),
+		healthNotify:        make(chan struct{}, 1),
+		unhealthyReasons:    make(map[string]map[HealthReason]struct{}),
 	}
 }
 
 // ListPhysicalDevices lists all physical GPU devices (including partitions) available on this node.
 func (ngm *nvidiaGPUManager) ListPhysicalDevices() map[string]pluginapi.Device {
 	if ngm.gpuConfig.GPUPartitionSize == "" {
-		return ngm.devices
+		return ngm.ListPhysicalGPUs()
 	}
 	return ngm.migDeviceManager.ListGPUPartitionDevices()
+}
+
+// ListPhysicalGPUs returns the underlying physical GPU devices (e.g. nvidia0,
+// nvidia1) on this node regardless of whether MIG partitioning is enabled.
+// Reset target validation must use this map rather than ListPhysicalDevices so
+// that physical GPU targets are not validated against the MIG partition map.
+func (ngm *nvidiaGPUManager) ListPhysicalGPUs() map[string]pluginapi.Device {
+	ngm.devicesMutex.Lock()
+	defer ngm.devicesMutex.Unlock()
+
+	out := make(map[string]pluginapi.Device, len(ngm.devices))
+	for k, v := range ngm.devices {
+		out[k] = v
+	}
+	return out
+}
+
+// PhysicalGPUIDs returns the sorted physical GPU device names (e.g. "nvidia0",
+// "nvidia1") on the node, independent of MIG partitioning or GPU sharing.
+func (ngm *nvidiaGPUManager) PhysicalGPUIDs() []string {
+	ngm.devicesMutex.Lock()
+	defer ngm.devicesMutex.Unlock()
+
+	ids := make([]string, 0, len(ngm.devices))
+	for id := range ngm.devices {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// MIGDeviceManager returns the underlying MIG DeviceManager.
+func (ngm *nvidiaGPUManager) MIGDeviceManager() *mig.DeviceManager {
+	return &ngm.migDeviceManager
 }
 
 func (ngm *nvidiaGPUManager) ListHealthCriticalXid() []int {
@@ -216,7 +266,9 @@ func (ngm *nvidiaGPUManager) DeviceSpec(deviceID string) ([]pluginapi.DeviceSpec
 		deviceID = physicalDeviceID
 	}
 	if ngm.gpuConfig.GPUPartitionSize == "" {
+		ngm.devicesMutex.Lock()
 		dev, ok := ngm.devices[deviceID]
+		ngm.devicesMutex.Unlock()
 		if !ok {
 			return deviceSpecs, fmt.Errorf("invalid allocation request with non-existing device %s", deviceID)
 		}
@@ -269,7 +321,7 @@ func (ngm *nvidiaGPUManager) discoverGPUs() error {
 		if err != nil {
 			glog.Errorf("unable to get topology for device with index %d", i, err)
 		}
-		ngm.SetDeviceHealth(path, pluginapi.Healthy, topologyInfo)
+		ngm.registerDevice(path, topologyInfo)
 	}
 
 	return nil
@@ -310,8 +362,8 @@ func (ngm *nvidiaGPUManager) discoverNumGPUs() (int, error) {
 	return deviceCount, nil
 }
 
-// isMpsHealthy checks whether MPS control daemon is running and healhty on the node.
-func (ngm *nvidiaGPUManager) isMpsHealthy() error {
+// IsMPSHealthy checks whether the MPS control daemon is running and healthy on the node.
+func IsMPSHealthy() error {
 	var out bytes.Buffer
 	reader, writer := io.Pipe()
 	defer writer.Close()
@@ -339,6 +391,11 @@ func (ngm *nvidiaGPUManager) isMpsHealthy() error {
 	return nil
 }
 
+// IsMPSHealthy checks whether MPS control daemon is running and healthy on the node.
+func (ngm *nvidiaGPUManager) IsMPSHealthy() error {
+	return IsMPSHealthy()
+}
+
 func (ngm *nvidiaGPUManager) Envs(numDevicesRequested int) map[string]string {
 	if ngm.gpuConfig.GPUSharingConfig.GPUSharingStrategy == gpusharing.MPS {
 		activeThreadLimit := numDevicesRequested * 100 / ngm.gpuConfig.GPUSharingConfig.MaxSharedClientsPerGPU
@@ -354,18 +411,140 @@ func (ngm *nvidiaGPUManager) Envs(numDevicesRequested int) map[string]string {
 	return map[string]string{}
 }
 
-// SetDeviceHealth sets the health status for a GPU device or partition if MIG is enabled
-func (ngm *nvidiaGPUManager) SetDeviceHealth(name string, health string, topology *pluginapi.TopologyInfo) {
-	ngm.devicesMutex.Lock()
-	defer ngm.devicesMutex.Unlock()
+// DeviceHealth returns the health status currently tracked for a physical GPU,
+// MIG partition, or virtual GPU device ID.
+func (ngm *nvidiaGPUManager) DeviceHealth(name string) string {
+	if gpusharing.IsVirtualDeviceID(name) {
+		if physID, err := gpusharing.VirtualToPhysicalDeviceID(name); err == nil {
+			name = physID
+		}
+	}
 
 	reg := regexp.MustCompile(nvidiaDeviceRE)
-
 	if reg.MatchString(name) {
+		ngm.devicesMutex.Lock()
+		defer ngm.devicesMutex.Unlock()
+		if dev, ok := ngm.devices[name]; ok {
+			return dev.Health
+		}
+		return ""
+	}
+	if dev, ok := ngm.migDeviceManager.ListGPUPartitionDevices()[name]; ok {
+		return dev.Health
+	}
+	return ""
+}
+
+func (ngm *nvidiaGPUManager) normalizeDeviceID(name string) string {
+	if gpusharing.IsVirtualDeviceID(name) {
+		if physID, err := gpusharing.VirtualToPhysicalDeviceID(name); err == nil {
+			return physID
+		}
+	}
+	return name
+}
+
+func (ngm *nvidiaGPUManager) setDeviceHealthLocked(name, health string, topology *pluginapi.TopologyInfo) {
+	reg := regexp.MustCompile(nvidiaDeviceRE)
+	if reg.MatchString(name) {
+		if topology == nil {
+			if existing, ok := ngm.devices[name]; ok {
+				topology = existing.Topology
+			}
+		}
 		ngm.devices[name] = pluginapi.Device{ID: name, Health: health, Topology: topology}
 	} else {
 		ngm.migDeviceManager.SetDeviceHealth(name, health, topology)
 	}
+}
+
+func (ngm *nvidiaGPUManager) notifyHealth() {
+	if ngm.healthNotify != nil {
+		select {
+		case ngm.healthNotify <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (ngm *nvidiaGPUManager) registerDevice(name string, topology *pluginapi.TopologyInfo) {
+	name = ngm.normalizeDeviceID(name)
+	ngm.devicesMutex.Lock()
+	defer ngm.devicesMutex.Unlock()
+	health := pluginapi.Healthy
+	if len(ngm.unhealthyReasons[name]) > 0 {
+		health = pluginapi.Unhealthy
+	}
+	ngm.setDeviceHealthLocked(name, health, topology)
+}
+
+func (ngm *nvidiaGPUManager) setUnhealthy(name string, reason HealthReason, topology *pluginapi.TopologyInfo, notify bool) {
+	if reason == "" {
+		glog.Errorf("device-plugin: ignoring SetUnhealthy on %s with empty reason", name)
+		return
+	}
+	name = ngm.normalizeDeviceID(name)
+
+	ngm.devicesMutex.Lock()
+	if ngm.unhealthyReasons == nil {
+		ngm.unhealthyReasons = make(map[string]map[HealthReason]struct{})
+	}
+	reasons := ngm.unhealthyReasons[name]
+	if reasons == nil {
+		reasons = make(map[HealthReason]struct{})
+		ngm.unhealthyReasons[name] = reasons
+	}
+	reasons[reason] = struct{}{}
+	ngm.setDeviceHealthLocked(name, pluginapi.Unhealthy, topology)
+	ngm.devicesMutex.Unlock()
+
+	glog.Infof("device-plugin: %s device marked as Unhealthy (reason=%s)", name, reason)
+	if notify {
+		ngm.notifyHealth()
+	}
+}
+
+func (ngm *nvidiaGPUManager) setHealthy(name string, reason HealthReason, topology *pluginapi.TopologyInfo, notify bool) {
+	if reason == "" {
+		glog.Errorf("device-plugin: ignoring SetHealthy on %s with empty reason", name)
+		return
+	}
+	name = ngm.normalizeDeviceID(name)
+
+	ngm.devicesMutex.Lock()
+	if reasons := ngm.unhealthyReasons[name]; reasons != nil {
+		delete(reasons, reason)
+		if len(reasons) == 0 {
+			delete(ngm.unhealthyReasons, name)
+		}
+	}
+	remaining := len(ngm.unhealthyReasons[name])
+	if remaining == 0 {
+		ngm.setDeviceHealthLocked(name, pluginapi.Healthy, topology)
+	}
+	ngm.devicesMutex.Unlock()
+
+	if remaining == 0 {
+		glog.Infof("device-plugin: %s device marked as Healthy (cleared reason=%s)", name, reason)
+		if notify {
+			ngm.notifyHealth()
+		}
+	} else {
+		glog.Infof("device-plugin: %s device remains Unhealthy after clearing reason=%s (%d reason(s) remain)", name, reason, remaining)
+	}
+}
+
+// SetUnhealthy adds an unhealthy reason (taint) to a GPU device or MIG partition,
+// marks it Unhealthy, and notifies ListAndWatch subscribers. Empty reasons are ignored.
+func (ngm *nvidiaGPUManager) SetUnhealthy(name, reason string) {
+	ngm.setUnhealthy(name, HealthReason(reason), nil, true)
+}
+
+// SetHealthy removes reason from a GPU device or MIG partition. The device only
+// transitions back to Healthy and notifies ListAndWatch subscribers when no
+// unhealthy reasons remain. Empty reasons are ignored.
+func (ngm *nvidiaGPUManager) SetHealthy(name, reason string) {
+	ngm.setHealthy(name, HealthReason(reason), nil, true)
 }
 
 // Checks if the two nvidia paths exist. Could be used to verify if the driver
@@ -413,7 +592,7 @@ func (ngm *nvidiaGPUManager) Start() error {
 	}
 
 	if ngm.gpuConfig.GPUSharingConfig.GPUSharingStrategy == "mps" {
-		if err := ngm.isMpsHealthy(); err != nil {
+		if err := ngm.IsMPSHealthy(); err != nil {
 			return fmt.Errorf("NVIDIA MPS is not running on this node: %v", err)
 		}
 		ngm.mountPaths = append(ngm.mountPaths, pluginapi.Mount{HostPath: nvidiaMpsDir, ContainerPath: nvidiaMpsDir, ReadOnly: false})

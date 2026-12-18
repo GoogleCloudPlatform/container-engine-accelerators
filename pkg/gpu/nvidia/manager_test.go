@@ -20,6 +20,7 @@ import (
 	"os"
 	"path"
 	"reflect"
+	"sync"
 	"testing"
 
 	"github.com/GoogleCloudPlatform/container-engine-accelerators/pkg/gpu/nvidia/nvmlutil"
@@ -441,9 +442,161 @@ func TestNvidiaGPUManagerDeviceSpecUnhealthyVGPU(t *testing.T) {
 	if err := ngm.Start(); err != nil {
 		t.Fatalf("ngm.Start() failed: %v", err)
 	}
-	ngm.SetDeviceHealth("nvidia0", pluginapi.Unhealthy, nil)
+	ngm.SetUnhealthy("nvidia0", string(HealthReasonXID))
 
 	if got, err := ngm.DeviceSpec("nvidia0"); err == nil {
 		t.Errorf("ngm.DeviceSpec(%q) = (%v, nil), want non-nil error", "nvidia0", got)
+	}
+}
+
+func TestListPhysicalGPUsAndHealthAcrossModes(t *testing.T) {
+	topo0 := &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 0}}}
+	topo1 := &pluginapi.TopologyInfo{Nodes: []*pluginapi.NUMANode{{ID: 1}}}
+
+	devDir := t.TempDir()
+	procDir := t.TempDir()
+	ngm := NewNvidiaGPUManager(devDir, procDir, nil, GPUConfig{
+		GPUPartitionSize: "3g.20gb",
+		GPUSharingConfig: GPUSharingConfig{
+			GPUSharingStrategy:     "time-sharing",
+			MaxSharedClientsPerGPU: 2,
+		},
+	})
+	ngm.registerDevice("nvidia0", topo0)
+	ngm.registerDevice("nvidia1", topo1)
+	ngm.registerDevice("nvidia0/gi1", topo0)
+	ngm.registerDevice("nvidia0/gi2", topo0)
+	ngm.registerDevice("nvidia1/gi1", topo1)
+	ngm.registerDevice("nvidia1/gi2", topo1)
+
+	// ListPhysicalDevices returns the partition map on MIG nodes, whereas
+	// ListPhysicalGPUs and PhysicalGPUIDs return the physical GPUs (nvidia0, nvidia1).
+	if got := ngm.PhysicalGPUIDs(); !reflect.DeepEqual(got, []string{"nvidia0", "nvidia1"}) {
+		t.Errorf("PhysicalGPUIDs() = %v, want [nvidia0 nvidia1]", got)
+	}
+	physGPUs := ngm.ListPhysicalGPUs()
+	if _, ok := physGPUs["nvidia0"]; !ok {
+		t.Error("ListPhysicalGPUs() missing nvidia0")
+	}
+	if _, ok := physGPUs["nvidia0/gi1"]; ok {
+		t.Error("ListPhysicalGPUs() must not contain MIG partitions")
+	}
+
+	// Setting health via virtual device ID (nvidia0/gi1/vgpu0) updates the
+	// backing MIG partition (nvidia0/gi1) and preserves its Topology.
+	ngm.SetUnhealthy("nvidia0/gi1/vgpu0", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia0/gi1"); got != pluginapi.Unhealthy {
+		t.Errorf("DeviceHealth(nvidia0/gi1) = %q, want %q", got, pluginapi.Unhealthy)
+	}
+	if got := ngm.DeviceHealth("nvidia0/gi1/vgpu1"); got != pluginapi.Unhealthy {
+		t.Errorf("DeviceHealth(nvidia0/gi1/vgpu1) = %q, want %q", got, pluginapi.Unhealthy)
+	}
+	allDevs := ngm.ListDevices()
+	if dev := allDevs["nvidia0/gi1/vgpu0"]; dev.Health != pluginapi.Unhealthy || !reflect.DeepEqual(dev.Topology, topo0) {
+		t.Errorf("ListDevices()[nvidia0/gi1/vgpu0] = %+v, want Unhealthy with preserved topology", dev)
+	}
+	if dev := allDevs["nvidia0/gi2/vgpu0"]; dev.Health != pluginapi.Healthy {
+		t.Errorf("ListDevices()[nvidia0/gi2/vgpu0].Health = %q, want Healthy", dev.Health)
+	}
+
+	// Setting health via non-MIG virtual device ID (nvidia0/vgpu0) updates
+	// physical GPU nvidia0 and preserves its Topology.
+	ngm.SetUnhealthy("nvidia0/vgpu0", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Unhealthy {
+		t.Errorf("DeviceHealth(nvidia0) = %q, want %q", got, pluginapi.Unhealthy)
+	}
+	if got := ngm.ListPhysicalGPUs()["nvidia0"].Topology; !reflect.DeepEqual(got, topo0) {
+		t.Errorf("nvidia0 topology = %+v, want %+v", got, topo0)
+	}
+}
+
+func TestDeviceSpecConcurrentWithHealthUpdates(t *testing.T) {
+	devDir := t.TempDir()
+	procDir := t.TempDir()
+	ngm := NewNvidiaGPUManager(devDir, procDir, nil, GPUConfig{})
+	ngm.registerDevice("nvidia0", nil)
+	ngm.registerDevice("nvidia1", nil)
+
+	const iters = 200
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			if i%2 == 0 {
+				ngm.SetUnhealthy("nvidia0", string(HealthReasonGPUReset))
+			} else {
+				ngm.SetHealthy("nvidia0", string(HealthReasonGPUReset))
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < iters; i++ {
+			specs, err := ngm.DeviceSpec("nvidia1")
+			if err != nil {
+				t.Errorf("DeviceSpec(nvidia1) unexpected err: %v", err)
+				return
+			}
+			if len(specs) != 1 {
+				t.Errorf("DeviceSpec(nvidia1) len = %d, want 1", len(specs))
+				return
+			}
+			_, _ = ngm.DeviceSpec("nvidia0")
+		}
+	}()
+	wg.Wait()
+}
+
+func TestSetUnhealthyAndSetHealthyReasons(t *testing.T) {
+	devDir := t.TempDir()
+	procDir := t.TempDir()
+	ngm := NewNvidiaGPUManager(devDir, procDir, nil, GPUConfig{})
+	ngm.registerDevice("nvidia0", nil)
+	ngm.registerDevice("nvidia1", nil)
+
+	// Empty reasons are rejected and must not mutate device health or clear active taints.
+	ngm.SetUnhealthy("nvidia0", "")
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Healthy {
+		t.Fatalf("after empty-reason SetUnhealthy, health = %q, want Healthy", got)
+	}
+
+	// Adding two independent reasons (gpu-reset + xid) keeps nvidia0 Unhealthy
+	// when only gpu-reset is cleared (e.g. pre-reset abort) or empty reason is passed.
+	ngm.SetUnhealthy("nvidia0/vgpu0", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Unhealthy {
+		t.Fatalf("after gpu-reset SetUnhealthy, health = %q, want Unhealthy", got)
+	}
+	ngm.SetUnhealthy("nvidia0", string(HealthReasonXID))
+	ngm.SetHealthy("nvidia0", "")
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Unhealthy {
+		t.Fatalf("after empty-reason SetHealthy, health = %q, want Unhealthy", got)
+	}
+	ngm.SetHealthy("nvidia0/vgpu0", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Unhealthy {
+		t.Fatalf("after clearing only gpu-reset with xid still active, health = %q, want Unhealthy", got)
+	}
+
+	// Clearing xid explicitly (as post-reset recovery does) transitions nvidia0 back to Healthy.
+	ngm.SetHealthy("nvidia0", string(HealthReasonXID))
+	if got := ngm.DeviceHealth("nvidia0"); got != pluginapi.Healthy {
+		t.Fatalf("after clearing xid, health = %q, want Healthy", got)
+	}
+
+	// Subsequent single-reason taint/clear round-trip transitions cleanly back to Healthy.
+	ngm.SetUnhealthy("nvidia1", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia1"); got != pluginapi.Unhealthy {
+		t.Fatalf("nvidia1 health = %q, want Unhealthy", got)
+	}
+	ngm.SetHealthy("nvidia1", string(HealthReasonGPUReset))
+	if got := ngm.DeviceHealth("nvidia1"); got != pluginapi.Healthy {
+		t.Fatalf("nvidia1 health after clearing single reason = %q, want Healthy", got)
+	}
+
+	// healthNotify must be buffered and signaled without blocking when ListAndWatch is absent.
+	select {
+	case <-ngm.healthNotify:
+	default:
+		t.Fatal("expected healthNotify signal after SetUnhealthy/SetHealthy")
 	}
 }
