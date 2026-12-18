@@ -28,7 +28,7 @@ import (
 	"github.com/containerd/nri/pkg/api"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
-	podresources "k8s.io/kubelet/pkg/apis/podresources/v1alpha1"
+	podresources "k8s.io/kubelet/pkg/apis/podresources/v1"
 )
 
 // Tests for binding annotated device injection to kubelet GPU allocations.
@@ -203,7 +203,7 @@ func TestCreateContainerEdgeCases(t *testing.T) {
 	}
 }
 
-// fakeKubelet serves the v1alpha1 PodResources API the way the kubelet does.
+// fakeKubelet serves the v1 PodResources API the way the kubelet does.
 type fakeKubelet struct {
 	podresources.UnimplementedPodResourcesListerServer
 	resp *podresources.ListPodResourcesResponse
