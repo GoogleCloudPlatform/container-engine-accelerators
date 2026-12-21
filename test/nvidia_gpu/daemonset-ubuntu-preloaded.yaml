@@ -40,6 +40,8 @@ spec:
                     operator: Exists
       tolerations:
         - operator: "Exists"
+      hostNetwork: true
+      hostPID: true
       volumes:
         - name: dev
           hostPath:
